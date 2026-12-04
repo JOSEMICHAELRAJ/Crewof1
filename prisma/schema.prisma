@@ -22,67 +22,89 @@ model Freelancer {
 }
 
 model Client {
-  id                     String       @id @default(cuid())
+  id                     String         @id @default(cuid())
   freelancerId           String
-  freelancer             Freelancer   @relation(fields: [freelancerId], references: [id])
+  freelancer             Freelancer     @relation(fields: [freelancerId], references: [id], onDelete: Cascade)
   name                   String
   email                  String
   company                String?
-  trustScore             Int          @default(20)
-  autonomyLevel          Int          @default(0)
-  manualOverride         Boolean      @default(false)
+  trustScore             Int            @default(20)
+  autonomyLevel          Int            @default(0)
+  manualOverride         Boolean        @default(false)
   maxDiscountPctOverride Int?
   maxDelayDaysOverride   Int?
   toneOverride           String?
   invoices               Invoice[]
   messages               Message[]
   trustEvents            TrustEvent[]
-  hearings              TrustHearing[]
-  createdAt              DateTime     @default(now())
+  hearings               TrustHearing[]
+  createdAt              DateTime       @default(now())
+
+  @@index([freelancerId])
 }
 
 model Invoice {
   id          String    @id @default(cuid())
   clientId    String
-  client      Client    @relation(fields: [clientId], references: [id])
+  client      Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
   amount      Float
   amountPaid  Float     @default(0)
   description String
   dueDate     DateTime
   paidAt      DateTime?
+  /// "draft" | "sent" | "overdue" | "partial" | "disputed" | "paid"
   status      String    @default("draft")
   messages    Message[]
   createdAt   DateTime  @default(now())
+
+  @@index([clientId, status])
+  @@index([status, dueDate])
 }
 
 model Message {
-  id          String       @id @default(cuid())
-  invoiceId   String
-  invoice     Invoice      @relation(fields: [invoiceId], references: [id])
-  clientId    String
-  client      Client       @relation(fields: [clientId], references: [id])
-  sender      String
-  content     String
-  status      String
-  trustEvents TrustEvent[]
-  createdAt   DateTime     @default(now())
+  id               String       @id @default(cuid())
+  invoiceId        String
+  invoice          Invoice      @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  clientId         String
+  client           Client       @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  /// "client" | "agent" | "freelancer"
+  sender           String
+  content          String
+  /// "drafted" | "approved_unedited" | "approved_edited" | "rejected" | "auto_sent" | "escalated" | "resolved" | "received" (inbound client message)
+  status           String
+  /// "routine" | "negotiation" | "dispute" (null for legacy rows)
+  situationType    String?
+  /// Why the agent escalated (keyword hit, policy limit, etc.)
+  escalationReason String?
+  /// Set when an escalated message is marked resolved by the freelancer
+  resolvedAt       DateTime?
+  resolutionNote   String?
+  trustEvents      TrustEvent[]
+  createdAt        DateTime     @default(now())
+
+  @@index([clientId, status])
+  @@index([status, createdAt])
+  @@index([invoiceId, createdAt])
 }
 
 model TrustEvent {
   id        String   @id @default(cuid())
   clientId  String
-  client    Client   @relation(fields: [clientId], references: [id])
+  client    Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
   messageId String?
-  message   Message? @relation(fields: [messageId], references: [id])
+  message   Message? @relation(fields: [messageId], references: [id], onDelete: SetNull)
   delta     Int
   reason    String
   createdAt DateTime @default(now())
+
+  @@index([clientId, createdAt])
+  @@index([messageId])
 }
 
 model TrustHearing {
   id            String   @id @default(cuid())
   clientId      String
-  client        Client   @relation(fields: [clientId], references: [id])
+  client        Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
   triggerReason String
   evidenceJson  String
   prosecution   String
@@ -93,4 +115,6 @@ model TrustHearing {
   fromLevel     Int
   toLevel       Int
   createdAt     DateTime @default(now())
+
+  @@index([clientId, createdAt])
 }

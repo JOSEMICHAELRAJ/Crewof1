@@ -1,47 +1,44 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { applyTrustDelta, TRUST_DELTAS } from '@/lib/trustLadder';
-import { convene } from '@/lib/trustCourt';
+import { TRUST_DELTAS } from '@/lib/trustLadder';
+import { applyTrustDeltaWithCourt } from '@/lib/trustCourt';
+import { conflict, handleRouteError, LIMITS, notFound, optionalString, readJsonBody } from '@/lib/validate';
 
+// POST /api/messages/:id/approve — body { editedContent?: string }
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
-    const { editedContent } = await req.json().catch(() => ({}));
+    const body = await readJsonBody(req, { optional: true });
+    const editedContent = optionalString(body, 'editedContent', { maxLength: LIMITS.MAX_MESSAGE_LENGTH });
+
     const message = await prisma.message.findUnique({ where: { id } });
+    if (!message) throw notFound('Message not found');
+    if (message.status !== 'drafted') {
+      throw conflict(`Only drafted messages can be approved (this one is "${message.status}")`);
+    }
 
-    if (!message) return NextResponse.json({ error: 'Message not found' }, { status: 404 });
-
-    const wasEdited = editedContent && editedContent !== message.content;
+    const wasEdited = editedContent !== undefined && editedContent !== message.content.trim();
     const newStatus = wasEdited ? 'approved_edited' : 'approved_unedited';
     const delta = wasEdited ? TRUST_DELTAS.APPROVED_EDITED : TRUST_DELTAS.APPROVED_UNEDITED;
 
-    // Update message status BEFORE applyTrustDelta so evidence counts include this approval
-    const updatedMessage = await prisma.message.update({
-      where: { id },
-      data: { status: newStatus, content: editedContent ?? message.content },
+    // Conditional update guards against double-approval races.
+    // Update status BEFORE the trust delta so court evidence counts include this approval.
+    const { count } = await prisma.message.updateMany({
+      where: { id, status: 'drafted' },
+      data: { status: newStatus, content: wasEdited ? editedContent : message.content },
     });
+    if (count === 0) throw conflict('Message was already handled');
+    const updatedMessage = await prisma.message.findUniqueOrThrow({ where: { id } });
 
-    const trustResult = await applyTrustDelta(
+    const trust = await applyTrustDeltaWithCourt(
       message.clientId,
       delta,
       wasEdited ? 'approved with edits' : 'approved unedited',
       message.id
     );
 
-    if (trustResult.hearingNeeded) {
-      const courtResult = await convene(message.clientId, 'score_threshold');
-      return NextResponse.json({
-        message: updatedMessage,
-        ...trustResult,
-        hearing: courtResult.hearing,
-        leveledUp: courtResult.leveledUp,
-        leveledDown: courtResult.leveledDown,
-      });
-    }
-
-    return NextResponse.json({ message: updatedMessage, ...trustResult });
+    return NextResponse.json({ message: updatedMessage, ...trust });
   } catch (err) {
-    console.error(err);
-    return NextResponse.json({ error: 'Failed to approve message' }, { status: 500 });
+    return handleRouteError(err, '[POST /api/messages/:id/approve]', 'Failed to approve message');
   }
 }

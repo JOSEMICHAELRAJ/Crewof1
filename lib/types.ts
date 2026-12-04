@@ -10,7 +10,9 @@ export type MessageStatus =
   | "approved_edited"
   | "rejected"
   | "auto_sent"
-  | "escalated";
+  | "escalated"
+  | "resolved"
+  | "received"; // inbound client message
 
 export type InvoiceStatus =
   | "draft"

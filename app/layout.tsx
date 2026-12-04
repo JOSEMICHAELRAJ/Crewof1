@@ -1,35 +1,29 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
-import Link from "next/link";
-import NavLinks from "./NavLinks.tsx";
+import type { Metadata, Viewport } from "next";
+import { Geist, Geist_Mono, Instrument_Serif } from "next/font/google";
+import { AppShell } from "@/components/shell/AppShell";
 import "./globals.css";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
 const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
+const display = Instrument_Serif({ variable: "--font-display-serif", subsets: ["latin"], weight: "400", style: ["normal", "italic"] });
 
 export const metadata: Metadata = {
-  title: "Collect — AI Payment Agent",
-  description: "An AI agent that has awkward money conversations on your behalf",
+  title: { default: "Collect — AI payment agent", template: "%s · Collect" },
+  description: "An AI agent that has the awkward money conversations on your behalf.",
+};
+
+export const viewport: Viewport = {
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#101614" },
+    { media: "(prefers-color-scheme: dark)", color: "#0b0d0d" },
+  ],
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${geistSans.variable} ${geistMono.variable} h-full`}>
-      <body className="h-full flex flex-col" style={{ background: "var(--bg)" }}>
-        <header
-          style={{ background: "var(--surface)", borderBottom: "1px solid var(--border)" }}
-          className="flex items-center justify-between px-6 h-12 shrink-0 sticky top-0 z-20"
-        >
-          <Link
-            href="/"
-            className="flex items-center gap-2 font-semibold text-sm tracking-tight"
-            style={{ color: "var(--text-primary)" }}
-          >
-            <span style={{ color: "var(--accent)" }}>◆</span> Collect
-          </Link>
-          <NavLinks />
-        </header>
-        <main className="flex-1 overflow-auto">{children}</main>
+    <html lang="en" className={`${geistSans.variable} ${geistMono.variable} ${display.variable}`}>
+      <body className="min-h-dvh bg-canvas text-ink antialiased">
+        <AppShell>{children}</AppShell>
       </body>
     </html>
   );

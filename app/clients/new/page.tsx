@@ -1,76 +1,110 @@
 "use client";
-import { useState } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
+import { useState } from "react";
+import { api, notifyInboxChanged } from "@/lib/ui/api";
+import { cx } from "@/lib/ui/format";
+import { LEVELS, STARTING_SCORE, TRUST_DELTAS } from "@/lib/ui/levels";
+import { Icon } from "@/components/ui/Icon";
+import { useToast } from "@/components/ui/Toast";
+import { Avatar, Button, Card, Field, Input, Page, PageHeader } from "@/components/ui/primitives";
+import { LevelBadge, TrustMeter } from "@/components/domain/trust";
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function NewClientPage() {
   const router = useRouter();
+  const toast = useToast();
   const [form, setForm] = useState({ name: "", email: "", company: "" });
+  const [errors, setErrors] = useState<{ name?: string; email?: string; form?: string }>({});
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!form.name || !form.email) { setError("Name and email are required."); return; }
+    const errs: typeof errors = {};
+    if (!form.name.trim()) errs.name = "Name is required";
+    if (!form.email.trim()) errs.email = "Email is required";
+    else if (!EMAIL_RE.test(form.email.trim())) errs.email = "That doesn't look like an email address";
+    setErrors(errs);
+    if (errs.name || errs.email) return;
+
     setSaving(true);
-    setError("");
-    const r = await fetch("/api/clients", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(form),
-    });
-    const data = await r.json();
-    setSaving(false);
-    if (!r.ok) { setError(data.error ?? "Failed to create client."); return; }
-    router.push(`/clients/${data.id}`);
+    try {
+      const c = await api<{ id: string }>("/api/clients", {
+        method: "POST",
+        json: { name: form.name.trim(), email: form.email.trim(), company: form.company.trim() || undefined },
+      });
+      toast.push({ tone: "success", title: `${form.name.trim()} added`, body: "Starting in observe-only mode." });
+      notifyInboxChanged();
+      router.push(`/clients/${c.id}`);
+    } catch (err) {
+      setErrors({ form: (err as Error).message });
+      setSaving(false);
+    }
   }
 
+  const previewName = form.name.trim() || "New client";
+
   return (
-    <div className="max-w-lg mx-auto px-6 py-8">
-      <Link href="/" className="text-sm mb-4 inline-block" style={{ color: "var(--text-muted)" }}>← Back</Link>
-      <h1 className="text-2xl font-bold tracking-tight mb-1">New client</h1>
-      <p className="text-sm mb-6" style={{ color: "var(--text-secondary)" }}>
-        New clients start at Trust Score 20 (Level 0 — Observe only). Every message will be drafted for your approval until you trust the agent with that relationship.
-      </p>
+    <Page width="medium">
+      <PageHeader back={{ href: "/", label: "Overview" }} eyebrow="New relationship" title="Add a client"
+        subtitle="Collect starts cautious. It drafts every message for your approval, then earns autonomy as you approve." />
 
-      <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-        <div>
-          <label className="block text-xs font-medium mb-1" style={{ color: "var(--text-secondary)" }}>Name *</label>
-          <input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
-            placeholder="Anjali Menon"
-            className="w-full text-sm px-3 py-2.5 rounded-lg focus:outline-none focus:ring-2"
-            style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text-primary)",
-              ["--tw-ring-color" as string]: "var(--accent)" }} />
-        </div>
-        <div>
-          <label className="block text-xs font-medium mb-1" style={{ color: "var(--text-secondary)" }}>Email *</label>
-          <input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })}
-            placeholder="anjali@example.com"
-            className="w-full text-sm px-3 py-2.5 rounded-lg focus:outline-none"
-            style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text-primary)" }} />
-        </div>
-        <div>
-          <label className="block text-xs font-medium mb-1" style={{ color: "var(--text-secondary)" }}>Company (optional)</label>
-          <input value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })}
-            placeholder="Acme Studio"
-            className="w-full text-sm px-3 py-2.5 rounded-lg focus:outline-none"
-            style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text-primary)" }} />
-        </div>
+      <div className="grid grid-cols-1 md:grid-cols-[1fr_320px] gap-6 items-start">
+        <Card className="p-6">
+          <form onSubmit={submit} noValidate className="flex flex-col gap-5">
+            <Field label="Name" error={errors.name}>
+              {(p) => <Input {...p} autoFocus autoComplete="off" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Anjali Menon" />}
+            </Field>
+            <Field label="Email" error={errors.email} hint="Where reminders and replies are sent.">
+              {(p) => <Input {...p} type="email" autoComplete="off" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="anjali@studio.com" />}
+            </Field>
+            <Field label="Company" optional>
+              {(p) => <Input {...p} value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })} placeholder="Acme Studio" />}
+            </Field>
 
-        {error && <p className="text-sm px-3 py-2 rounded-lg" style={{ background: "#fee2e2", color: "#dc2626" }}>{error}</p>}
+            {errors.form && (
+              <p role="alert" className="flex items-center gap-2 text-sm rounded-lg px-3 py-2.5 bg-danger-soft text-ink">
+                <Icon name="alert" size={15} className="text-danger" />{errors.form}
+              </p>
+            )}
 
-        <div className="pt-2 rounded-xl p-4" style={{ background: "var(--accent-light)", border: "1px solid var(--accent-mid)" }}>
-          <p className="text-xs font-semibold mb-1" style={{ color: "var(--accent)" }}>Trust Ladder starts at Level 0</p>
-          <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-            Every message to this client will be drafted for your approval. As you approve drafts unedited, the trust score rises. At 40 it reaches Level 1, at 75 Level 2.
-          </p>
-        </div>
+            <div className="flex items-center gap-3 pt-1">
+              <Button type="submit" size="lg" loading={saving} icon="plus">Create client</Button>
+              <Button variant="ghost" size="lg" onClick={() => router.back()}>Cancel</Button>
+            </div>
+          </form>
+        </Card>
 
-        <button type="submit" disabled={saving}
-          className="py-2.5 rounded-lg text-sm font-semibold text-white transition-opacity"
-          style={{ background: "var(--accent)", opacity: saving ? 0.6 : 1 }}>
-          {saving ? "Creating…" : "Create client"}
-        </button>
-      </form>
-    </div>
+        {/* live preview */}
+        <aside aria-label="Preview" className="flex flex-col gap-4">
+          <Card className="p-5">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-3 mb-3">Preview</p>
+            <div className="flex items-center gap-3">
+              <Avatar name={previewName} size={40} />
+              <div className="min-w-0">
+                <p className={cx("font-semibold truncate", form.name.trim() ? "text-ink" : "text-ink-3")}>{previewName}</p>
+                <p className="text-[13px] text-ink-3 truncate">{form.company.trim() || form.email.trim() || "—"}</p>
+              </div>
+            </div>
+            <div className="mt-4 pt-4 border-t border-line">
+              <div className="flex items-center justify-between mb-2">
+                <LevelBadge level={0} />
+                <span className="text-sm font-semibold tabular">{STARTING_SCORE}<span className="text-xs text-ink-3 font-normal">/100</span></span>
+              </div>
+              <TrustMeter score={STARTING_SCORE} level={0} showLabels />
+            </div>
+          </Card>
+
+          <Card className="p-5 bg-accent-soft border-transparent shadow-none">
+            <p className="text-[13px] font-semibold text-ink mb-2 flex items-center gap-1.5"><Icon name="ladder" size={14} className="text-accent" />How they&rsquo;ll earn trust</p>
+            <ul className="flex flex-col gap-1.5 text-[13px] text-ink-2">
+              <li>Each unedited approval adds <b className="text-ink">+{TRUST_DELTAS.APPROVED_UNEDITED}</b></li>
+              <li>At <b className="text-ink">{LEVELS[1].min}</b>: routine reminders send themselves</li>
+              <li>At <b className="text-ink">{LEVELS[2].min}</b>: the agent negotiates within your limits</li>
+            </ul>
+          </Card>
+        </aside>
+      </div>
+    </Page>
   );
 }

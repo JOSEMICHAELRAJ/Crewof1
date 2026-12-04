@@ -1,5 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { scoreToLevel } from "@/lib/trustLadder";
+import { STARTING_TRUST_SCORE } from "@/lib/trustConstants";
+import {
+  badRequest,
+  handleRouteError,
+  optionalNullableString,
+  readJsonBody,
+  requireString,
+} from "@/lib/validate";
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // GET /api/clients — all clients with trust info + outstanding balance
 export async function GET() {
@@ -55,23 +66,18 @@ export async function GET() {
 
     return NextResponse.json(enriched);
   } catch (err) {
-    console.error("[GET /api/clients]", err);
-    return NextResponse.json({ error: "Failed to fetch clients" }, { status: 500 });
+    return handleRouteError(err, "[GET /api/clients]", "Failed to fetch clients");
   }
 }
 
-// POST /api/clients — create a new client
+// POST /api/clients — body { name, email, company? }
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { name, email, company } = body;
-
-    if (!name || typeof name !== "string") {
-      return NextResponse.json({ error: "name is required" }, { status: 400 });
-    }
-    if (!email || typeof email !== "string") {
-      return NextResponse.json({ error: "email is required" }, { status: 400 });
-    }
+    const body = await readJsonBody(req);
+    const name = requireString(body, "name", { maxLength: 200 });
+    const email = requireString(body, "email", { maxLength: 320 });
+    if (!EMAIL_RE.test(email)) throw badRequest("email must be a valid email address");
+    const company = optionalNullableString(body, "company", { maxLength: 200, allowEmpty: true });
 
     // Get the single demo freelancer
     const freelancer = await prisma.freelancer.findFirst();
@@ -85,17 +91,16 @@ export async function POST(req: NextRequest) {
     const client = await prisma.client.create({
       data: {
         freelancerId: freelancer.id,
-        name: name.trim(),
-        email: email.trim(),
-        company: company?.trim() ?? null,
-        trustScore: 20,
-        autonomyLevel: 0,
+        name,
+        email,
+        company: company ? company : null,
+        trustScore: STARTING_TRUST_SCORE,
+        autonomyLevel: scoreToLevel(STARTING_TRUST_SCORE),
       },
     });
 
     return NextResponse.json(client, { status: 201 });
   } catch (err) {
-    console.error("[POST /api/clients]", err);
-    return NextResponse.json({ error: "Failed to create client" }, { status: 500 });
+    return handleRouteError(err, "[POST /api/clients]", "Failed to create client");
   }
 }

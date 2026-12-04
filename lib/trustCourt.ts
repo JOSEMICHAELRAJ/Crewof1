@@ -1,16 +1,10 @@
-import OpenAI from 'openai';
 import { prisma } from './prisma';
-import { scoreToLevel, TRUST_DELTAS } from './trustLadder';
+import { applyTrustDelta, scoreToLevel, TRUST_DELTAS, type TrustDeltaResult } from './trustLadder';
 import type { AutonomyLevel } from './types';
+import { chat, getLlmClient, DEFAULT_MODEL } from './llm';
 
-// ── Groq client (same pattern as lib/agent.ts) ────────────────────────────────
-const groq = new OpenAI({
-  apiKey: process.env.GROQ_API_KEY,
-  baseURL: 'https://api.groq.com/openai/v1',
-});
-
-const AGENT_MODEL = 'openai/gpt-oss-120b'; // 20b produces empty responses; using 120b for all agents
-const JUDGE_MODEL = 'openai/gpt-oss-120b';
+const AGENT_MODEL = DEFAULT_MODEL; // 20b produces empty responses; using 120b for all agents
+const JUDGE_MODEL = DEFAULT_MODEL;
 
 // ── Evidence types ────────────────────────────────────────────────────────────
 
@@ -158,16 +152,24 @@ async function callAgent(
   model: string,
   maxTokens = 300
 ): Promise<string> {
-  const completion = await groq.chat.completions.create({
-    model,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userContent },
-    ],
-    temperature: 0.4,
-    max_tokens: maxTokens,
-  });
-  return completion.choices[0]?.message?.content?.trim() ?? '';
+  return chat({ system: systemPrompt, user: userContent, model, temperature: 0.4, maxTokens });
+}
+
+/** Pull the first {...} JSON object out of a model response (tolerates code fences / chatter). */
+function extractJsonObject(raw: string): unknown {
+  const cleaned = raw.replace(/```(?:json)?/gi, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start === -1 || end <= start) throw new Error('no JSON object in judge output');
+    return JSON.parse(cleaned.slice(start, end + 1));
+  }
+}
+
+function errMsg(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e)).slice(0, 200);
 }
 
 const PROSECUTOR_SYSTEM = `You are the Prosecutor in a Trust Court hearing. Your job is to argue AGAINST raising this client's autonomy level. Cite only facts present in the evidence JSON provided. Write 4-6 sentences. If the evidence is strongly positive, focus only on residual risk and uncertainty. Never invent facts.`;
@@ -198,7 +200,8 @@ export function enforceVerdictRules(
   evidence: EvidencePacket,
   fromLevel: number
 ): VerdictResult {
-  let { verdict, reasoning, conditions } = result;
+  let { verdict, reasoning } = result;
+  const { conditions } = result;
 
   function override(reason: string) {
     if (verdict !== 'HOLD') {
@@ -276,79 +279,78 @@ export async function convene(
   clientId: string,
   triggerReason: string
 ): Promise<HearingResult> {
+  // 0. Fail fast with a clear error if the LLM isn't configured,
+  //    rather than persisting a hearing full of "unavailable" placeholders.
+  getLlmClient();
+
   // 1. Build evidence
   const evidence = await buildEvidencePacket(clientId);
   const evidenceStr = JSON.stringify(evidence, null, 2);
 
   const fromLevel = evidence.currentLevel;
 
-  // 2. Run Prosecutor and Defender in parallel
-  let prosecution = '';
-  let defense = '';
-
-  try {
-    [prosecution, defense] = await Promise.all([
-      callAgent(PROSECUTOR_SYSTEM, `Evidence:\n${evidenceStr}`, AGENT_MODEL).catch(async (e) => {
-        // Fallback to 120b if 20b not found
-        if (String(e).includes('model_not_found') || String(e).includes('404')) {
-          return callAgent(PROSECUTOR_SYSTEM, `Evidence:\n${evidenceStr}`, JUDGE_MODEL);
-        }
-        throw e;
-      }),
-      callAgent(DEFENDER_SYSTEM, `Evidence:\n${evidenceStr}`, AGENT_MODEL).catch(async (e) => {
-        if (String(e).includes('model_not_found') || String(e).includes('404')) {
-          return callAgent(DEFENDER_SYSTEM, `Evidence:\n${evidenceStr}`, JUDGE_MODEL);
-        }
-        throw e;
-      }),
-    ]);
-  } catch (e) {
-    prosecution = prosecution || 'Prosecution unavailable due to API error.';
-    defense = defense || 'Defense unavailable due to API error.';
-  }
-
-  // Guard against empty agent responses
-  if (!prosecution) prosecution = 'Prosecution unavailable (empty response from model).';
-  if (!defense) defense = 'Defense unavailable (empty response from model).';
+  // 2. Run Prosecutor and Defender in parallel; one failing must not wipe out the other.
+  const [prosecutionResult, defenseResult] = await Promise.allSettled([
+    callAgent(PROSECUTOR_SYSTEM, `Evidence:
+${evidenceStr}`, AGENT_MODEL),
+    callAgent(DEFENDER_SYSTEM, `Evidence:
+${evidenceStr}`, AGENT_MODEL),
+  ]);
+  const prosecution =
+    prosecutionResult.status === 'fulfilled'
+      ? prosecutionResult.value
+      : `Prosecution unavailable: ${errMsg(prosecutionResult.reason)}`;
+  const defense =
+    defenseResult.status === 'fulfilled'
+      ? defenseResult.value
+      : `Defense unavailable: ${errMsg(defenseResult.reason)}`;
 
   // 3. Judge
-  let judgeResult: VerdictResult = {
-    verdict: 'HOLD',
-    reasoning: 'Default HOLD due to judge parse failure.',
-    conditions: undefined,
-  };
-
+  let judgeResult: VerdictResult;
   try {
-    const judgeUserContent = `Evidence:\n${evidenceStr}\n\nProsecution argument:\n${prosecution}\n\nDefense argument:\n${defense}\n\nReturn your verdict as JSON only.`;
+    const judgeUserContent = `Evidence:
+${evidenceStr}
+
+Prosecution argument:
+${prosecution}
+
+Defense argument:
+${defense}
+
+Return your verdict as JSON only.`;
     const judgeRaw = await callAgent(buildJudgeSystem(), judgeUserContent, JUDGE_MODEL, 600);
+    const parsed = extractJsonObject(judgeRaw) as { verdict?: unknown; reasoning?: unknown; conditions?: unknown };
+    const verdict = typeof parsed.verdict === 'string' ? parsed.verdict.trim().toUpperCase() : '';
 
-    // Strip code fences defensively
-    const cleaned = judgeRaw
-      .replace(/```(?:json)?/gi, '')
-      .replace(/```/g, '')
-      .trim();
-
-    const parsed = JSON.parse(cleaned);
-    if (
-      parsed.verdict === 'PROMOTE' ||
-      parsed.verdict === 'HOLD' ||
-      parsed.verdict === 'DEMOTE'
-    ) {
+    if (verdict === 'PROMOTE' || verdict === 'HOLD' || verdict === 'DEMOTE') {
       judgeResult = {
-        verdict: parsed.verdict,
+        verdict,
         reasoning: String(parsed.reasoning ?? ''),
         conditions: parsed.conditions ? String(parsed.conditions) : undefined,
       };
     } else {
       judgeResult = {
         verdict: 'HOLD',
-        reasoning: `Judge returned unexpected verdict "${parsed.verdict}". Defaulting to HOLD.`,
+        reasoning: `Judge returned unexpected verdict "${String(parsed.verdict)}". Defaulting to HOLD.`,
       };
     }
   } catch (e) {
     judgeResult = {
       verdict: 'HOLD',
-      reasoning: `Judge failed to respond or returned unparseable output: ${String(e).slice(0, 200)}`,
+      reasoning: `Judge failed to respond or returned unparseable output (${errMsg(e)}). Defaulting to HOLD.`,
+    };
+  }
+
+  // A manually pinned level is the freelancer's call; the court may advise but not change it.
+  const { manualOverride } = await prisma.client.findUniqueOrThrow({
+    where: { id: clientId },
+    select: { manualOverride: true },
+  });
+  if (manualOverride && judgeResult.verdict !== 'HOLD') {
+    judgeResult = {
+      ...judgeResult,
+      verdict: 'HOLD',
+      reasoning: `${judgeResult.reasoning} Rule override: level is manually pinned (judge recommended ${judgeResult.verdict}).`,
     };
   }
 
@@ -377,12 +379,7 @@ export async function convene(
   });
 
   // 7. Apply level change if warranted
-  if (enforced.verdict === 'PROMOTE') {
-    await prisma.client.update({
-      where: { id: clientId },
-      data: { autonomyLevel: toLevel },
-    });
-  } else if (enforced.verdict === 'DEMOTE') {
+  if (toLevel !== fromLevel) {
     await prisma.client.update({
       where: { id: clientId },
       data: { autonomyLevel: toLevel },
@@ -391,7 +388,45 @@ export async function convene(
 
   return {
     hearing,
-    leveledUp: enforced.verdict === 'PROMOTE',
-    leveledDown: enforced.verdict === 'DEMOTE',
+    leveledUp: toLevel > fromLevel,
+    leveledDown: toLevel < fromLevel,
   };
+}
+
+
+// ── 3e. applyTrustDeltaWithCourt ──────────────────────────────────────────────
+
+export type TrustOutcome = TrustDeltaResult & {
+  hearing?: HearingResult['hearing'];
+  /** Set when a hearing was due but could not be convened (e.g. LLM unavailable). */
+  hearingError?: string;
+};
+
+/**
+ * Apply a trust delta and, if it crosses a promotion threshold, convene the court.
+ * A failed hearing never undoes the delta — the caller's action has already happened —
+ * so the error is reported in `hearingError` instead of being thrown.
+ */
+export async function applyTrustDeltaWithCourt(
+  clientId: string,
+  delta: number,
+  reason: string,
+  messageId?: string
+): Promise<TrustOutcome> {
+  const trust = await applyTrustDelta(clientId, delta, reason, messageId);
+  if (!trust.hearingNeeded) return trust;
+
+  try {
+    const court = await convene(clientId, 'score_threshold');
+    return {
+      ...trust,
+      newLevel: court.hearing.toLevel as AutonomyLevel,
+      hearing: court.hearing,
+      leveledUp: court.leveledUp,
+      leveledDown: court.leveledDown,
+    };
+  } catch (e) {
+    console.error('[trustCourt] automatic hearing failed', e);
+    return { ...trust, hearingError: `Trust hearing could not be convened: ${errMsg(e)}` };
+  }
 }
