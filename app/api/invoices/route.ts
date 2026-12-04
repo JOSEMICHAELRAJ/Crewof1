@@ -1,5 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import {
+  handleRouteError,
+  INVOICE_STATUSES,
+  notFound,
+  optionalEnum,
+  readJsonBody,
+  requireDate,
+  requireNumber,
+  requireString,
+} from "@/lib/validate";
 
 // GET /api/invoices — list invoices, optionally filtered by clientId
 export async function GET(req: NextRequest) {
@@ -17,66 +27,38 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(invoices);
   } catch (err) {
-    console.error("[GET /api/invoices]", err);
-    return NextResponse.json({ error: "Failed to fetch invoices" }, { status: 500 });
+    return handleRouteError(err, "[GET /api/invoices]", "Failed to fetch invoices");
   }
 }
 
-// POST /api/invoices — create a new invoice for a client
+// POST /api/invoices — body { clientId, amount > 0, description, dueDate, status? }
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { clientId, amount, description, dueDate, status } = body;
-
-    if (!clientId || typeof clientId !== "string") {
-      return NextResponse.json({ error: "clientId is required" }, { status: 400 });
-    }
-    if (!amount || typeof amount !== "number" || amount <= 0) {
-      return NextResponse.json(
-        { error: "amount must be a positive number" },
-        { status: 400 }
-      );
-    }
-    if (!description || typeof description !== "string") {
-      return NextResponse.json(
-        { error: "description is required" },
-        { status: 400 }
-      );
-    }
-    if (!dueDate) {
-      return NextResponse.json({ error: "dueDate is required" }, { status: 400 });
-    }
-
-    const parsedDate = new Date(dueDate);
-    if (isNaN(parsedDate.getTime())) {
-      return NextResponse.json(
-        { error: "dueDate must be a valid ISO date string" },
-        { status: 400 }
-      );
-    }
+    const body = await readJsonBody(req);
+    const clientId = requireString(body, "clientId");
+    const amount = requireNumber(body, "amount", { gt: 0, max: 1_000_000_000 });
+    const description = requireString(body, "description", { maxLength: 500 });
+    const dueDate = requireDate(body, "dueDate");
+    const status = optionalEnum(body, "status", INVOICE_STATUSES) ?? "draft";
 
     const client = await prisma.client.findUnique({ where: { id: clientId } });
-    if (!client) {
-      return NextResponse.json({ error: "Client not found" }, { status: 404 });
-    }
+    if (!client) throw notFound("Client not found");
 
-    const validStatuses = ["draft", "sent", "overdue", "partial", "disputed", "paid"];
-    const invoiceStatus =
-      status && validStatuses.includes(status) ? status : "draft";
-
+    const isPaid = status === "paid";
     const invoice = await prisma.invoice.create({
       data: {
         clientId,
         amount,
-        description: description.trim(),
-        dueDate: parsedDate,
-        status: invoiceStatus,
+        description,
+        dueDate,
+        status,
+        // Keep paid invoices internally consistent
+        ...(isPaid ? { amountPaid: amount, paidAt: new Date() } : {}),
       },
     });
 
     return NextResponse.json(invoice, { status: 201 });
   } catch (err) {
-    console.error("[POST /api/invoices]", err);
-    return NextResponse.json({ error: "Failed to create invoice" }, { status: 500 });
+    return handleRouteError(err, "[POST /api/invoices]", "Failed to create invoice");
   }
 }

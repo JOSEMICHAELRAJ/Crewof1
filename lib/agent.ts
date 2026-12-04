@@ -1,26 +1,14 @@
-import 'dotenv/config';
-import OpenAI from 'openai';
+import { chat } from './llm';
+import type { Decision, SituationType } from './types';
 
-const groq = new OpenAI({
-  apiKey: process.env.GROQ_API_KEY,
-  baseURL: 'https://api.groq.com/openai/v1',
-});
-
-const MODEL = 'openai/gpt-oss-120b';
+export type { Decision, SituationType };
 
 // ---------- TYPES ----------
-
-export type SituationType = 'routine' | 'negotiation' | 'dispute';
-
-export type Decision =
-  | { action: 'AUTO_SEND'; draftedMessage: string }
-  | { action: 'DRAFT_FOR_APPROVAL'; draftedMessage: string }
-  | { action: 'ESCALATE'; reason: string };
 
 interface ClientContext {
   id: string;
   name: string;
-  autonomyLevel: 0 | 1 | 2;
+  autonomyLevel: number; // 0 | 1 | 2 (stored as Int)
   toneOverride: string | null;
   maxDiscountPctOverride: number | null;
   maxDelayDaysOverride: number | null;
@@ -42,20 +30,9 @@ interface InvoiceContext {
   description: string;
 }
 
-// ---------- LOW-LEVEL LLM CALL ----------
-
-async function draftMessage(systemPrompt: string, userPrompt: string): Promise<string> {
-  const completion = await groq.chat.completions.create({
-    model: MODEL,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    temperature: 0.7,
-    max_tokens: 400,
-  });
-
-  return completion.choices[0]?.message?.content?.trim() ?? '';
+export interface NegotiationTerms {
+  requestedDiscountPct?: number;
+  requestedDelayDays?: number;
 }
 
 // ---------- SYSTEM PROMPT ----------
@@ -76,27 +53,93 @@ Output ONLY the message text. No preamble, no explanation, no quotation marks ar
 
 // ---------- SITUATION CLASSIFICATION ----------
 
-export function classifySituation(
-  clientMessage: string | undefined,
-  freelancer: FreelancerContext
-): SituationType {
-  if (!clientMessage) return 'routine';
-
-  const keywords = freelancer.escalationKeywords
+export function parseKeywords(raw: string): string[] {
+  return raw
     .split(',')
     .map((k) => k.trim().toLowerCase())
     .filter(Boolean);
+}
 
-  const lowerMessage = clientMessage.toLowerCase();
-  const hasEscalationKeyword = keywords.some((kw) => lowerMessage.includes(kw));
+/** First escalation keyword found in the message (case-insensitive substring match), or null. */
+export function findEscalationKeyword(
+  clientMessage: string | undefined,
+  freelancer: Pick<FreelancerContext, 'escalationKeywords'>
+): string | null {
+  if (!clientMessage) return null;
+  const lower = clientMessage.toLowerCase();
+  return parseKeywords(freelancer.escalationKeywords).find((kw) => lower.includes(kw)) ?? null;
+}
 
-  if (hasEscalationKeyword) return 'dispute';
+const NEGOTIATION_SIGNALS = [
+  'partial', 'delay', 'later', 'next month', 'discount', 'extension', 'installment', 'instalment',
+  'more time', 'extra time', 'split', 'postpone',
+];
 
-  // Simple heuristic for negotiation — expand this if needed
-  const negotiationSignals = ['partial', 'delay', 'later', 'next month', 'discount', 'extension', 'installment'];
-  const looksLikeNegotiation = negotiationSignals.some((sig) => lowerMessage.includes(sig));
+export function classifySituation(
+  clientMessage: string | undefined,
+  freelancer: Pick<FreelancerContext, 'escalationKeywords'>
+): SituationType {
+  if (!clientMessage) return 'routine';
+  if (findEscalationKeyword(clientMessage, freelancer)) return 'dispute';
 
-  return looksLikeNegotiation ? 'negotiation' : 'routine';
+  const lower = clientMessage.toLowerCase();
+  if (NEGOTIATION_SIGNALS.some((sig) => lower.includes(sig))) return 'negotiation';
+  // A concrete ask ("in two weeks", "15% off") is a negotiation even without a signal word.
+  const terms = extractNegotiationTerms(clientMessage);
+  return terms.requestedDelayDays !== undefined || terms.requestedDiscountPct !== undefined ? 'negotiation' : 'routine';
+}
+
+// ---------- NEGOTIATION TERM EXTRACTION ----------
+
+const NUMBER_WORDS: Record<string, number> = {
+  a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+  eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30,
+};
+const UNIT_DAYS: Record<string, number> = { day: 1, week: 7, month: 30 };
+
+/**
+ * Best-effort extraction of requested discount / delay from a client's message,
+ * so boundary checks have something concrete to work with. Takes the largest value mentioned.
+ */
+export function extractNegotiationTerms(clientMessage: string | undefined): NegotiationTerms {
+  if (!clientMessage) return {};
+  const lower = clientMessage.toLowerCase();
+  const terms: NegotiationTerms = {};
+
+  if (/discount|\boff\b|reduc|knock|lower the/.test(lower)) {
+    const pcts = [...lower.matchAll(/(\d+(?:\.\d+)?)\s*(?:%|percent)/g)].map((m) => parseFloat(m[1]));
+    if (pcts.length) terms.requestedDiscountPct = Math.max(...pcts);
+  }
+
+  const delays: number[] = [];
+  const numberPattern = `(\\d+|${Object.keys(NUMBER_WORDS).join('|')})`;
+  const re = new RegExp(`\\b${numberPattern}\\s*(?:more\\s+|extra\\s+|additional\\s+)?(day|week|month)s?\\b`, 'g');
+  for (const m of lower.matchAll(re)) {
+    const n = /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : NUMBER_WORDS[m[1]];
+    if (n !== undefined) delays.push(n * UNIT_DAYS[m[2]]);
+  }
+  if (delays.length === 0 && lower.includes('next month')) delays.push(30);
+  if (delays.length) terms.requestedDelayDays = Math.max(...delays);
+
+  return terms;
+}
+
+/** Human-readable description of the first boundary breached by the terms, or null if within bounds. */
+export function findBoundaryBreach(
+  client: ClientContext,
+  freelancer: FreelancerContext,
+  terms: NegotiationTerms
+): string | null {
+  const maxDiscount = client.maxDiscountPctOverride ?? freelancer.defaultMaxDiscountPct;
+  const maxDelay = client.maxDelayDaysOverride ?? freelancer.defaultMaxDelayDays;
+
+  if (terms.requestedDiscountPct !== undefined && terms.requestedDiscountPct > maxDiscount) {
+    return `Requested discount of ${terms.requestedDiscountPct}% exceeds the ${maxDiscount}% maximum`;
+  }
+  if (terms.requestedDelayDays !== undefined && terms.requestedDelayDays > maxDelay) {
+    return `Requested delay of ${terms.requestedDelayDays} days exceeds the ${maxDelay}-day maximum`;
+  }
+  return null;
 }
 
 // ---------- MESSAGE GENERATION (builds prompt from real data) ----------
@@ -126,28 +169,13 @@ Amount owed: $${remainingAmount.toFixed(2)} (of $${invoice.amount.toFixed(2)} to
 Days overdue: ${overdueDays}
 Situation type: ${situationType}
 ${clientMessage ? `The client just said: "${clientMessage}"\n\nWrite a reply that responds directly to what they said.` : 'Write a payment reminder message.'}
-${situationType === 'negotiation' ? `\nYou may agree to a delay of up to ${client.maxDelayDaysOverride ?? freelancer.defaultMaxDelayDays} days or a discount of up to ${client.maxDiscountPctOverride ?? freelancer.defaultMaxDiscountPct}% if it helps close this out. Try to get a specific commitment.` : ''}
+${situationType === 'negotiation' ? `\nYou may agree to a delay of up to ${client.maxDelayDaysOverride ?? freelancer.defaultMaxDelayDays} days or a discount of up to ${client.maxDiscountPctOverride ?? freelancer.defaultMaxDiscountPct}% if it helps close this out. Never offer more than that. Try to get a specific commitment.` : ''}
 `.trim();
 
-  return draftMessage(systemPrompt, userPrompt);
+  return chat({ system: systemPrompt, user: userPrompt, temperature: 0.7, maxTokens: 400 });
 }
 
 // ---------- DECISION LOGIC ----------
-
-interface NegotiationTerms {
-  requestedDiscountPct?: number;
-  requestedDelayDays?: number;
-}
-
-function withinBoundaries(client: ClientContext, freelancer: FreelancerContext, terms: NegotiationTerms): boolean {
-  const maxDiscount = client.maxDiscountPctOverride ?? freelancer.defaultMaxDiscountPct;
-  const maxDelay = client.maxDelayDaysOverride ?? freelancer.defaultMaxDelayDays;
-
-  if (terms.requestedDiscountPct !== undefined && terms.requestedDiscountPct > maxDiscount) return false;
-  if (terms.requestedDelayDays !== undefined && terms.requestedDelayDays > maxDelay) return false;
-
-  return true;
-}
 
 export async function decideAction(
   client: ClientContext,
@@ -158,10 +186,18 @@ export async function decideAction(
   negotiationTerms: NegotiationTerms = {}
 ): Promise<Decision> {
   // Rule 1: disputes ALWAYS escalate, no matter the trust level. No exceptions.
+  // Also escalate if a keyword appears even when the caller forced another situation type.
+  const keyword = findEscalationKeyword(clientMessage, freelancer);
+  if (keyword) {
+    return {
+      action: 'ESCALATE',
+      reason: `Client message contains the escalation keyword "${keyword}". Requires human review regardless of trust level.`,
+    };
+  }
   if (situationType === 'dispute') {
     return {
       action: 'ESCALATE',
-      reason: `Client message contains language matching escalation keywords. Requires human review regardless of trust level.`,
+      reason: 'Situation flagged as a dispute. Requires human review regardless of trust level.',
     };
   }
 
@@ -173,24 +209,32 @@ export async function decideAction(
       : { action: 'DRAFT_FOR_APPROVAL', draftedMessage };
   }
 
-  // Rule 3: negotiation
-  if (situationType === 'negotiation') {
-    const draftedMessage = await generateAgentMessage(client, freelancer, invoice, situationType, clientMessage);
-    // Only auto-send if explicit terms were provided AND they're within boundaries.
-    // Without explicit terms we can't verify boundaries, so always draft for approval.
-    const hasExplicitTerms =
-      negotiationTerms.requestedDiscountPct !== undefined ||
-      negotiationTerms.requestedDelayDays !== undefined;
-    const inBounds = withinBoundaries(client, freelancer, negotiationTerms);
-
-    return client.autonomyLevel === 2 && hasExplicitTerms && inBounds
-      ? { action: 'AUTO_SEND', draftedMessage }
-      : { action: 'DRAFT_FOR_APPROVAL', draftedMessage };
+  // Rule 3: negotiation. Explicit terms win over terms parsed from the message.
+  const terms: NegotiationTerms = { ...extractNegotiationTerms(clientMessage), ...stripUndefined(negotiationTerms) };
+  const breach = findBoundaryBreach(client, freelancer, terms);
+  if (breach) {
+    // The agent never acts beyond the freelancer's boundaries — hand it over.
+    return {
+      action: 'ESCALATE',
+      reason: `Boundary breach: ${breach}. Requires your decision.`,
+    };
   }
 
-  // Fallback (shouldn't be reached)
-  return {
-    action: 'DRAFT_FOR_APPROVAL',
-    draftedMessage: await generateAgentMessage(client, freelancer, invoice, 'routine', clientMessage),
-  };
+  const draftedMessage = await generateAgentMessage(client, freelancer, invoice, 'negotiation', clientMessage);
+  // Only auto-send if concrete terms are known AND within boundaries (checked above).
+  // Without terms we can't verify boundaries, so always draft for approval.
+  const hasExplicitTerms = terms.requestedDiscountPct !== undefined || terms.requestedDelayDays !== undefined;
+
+  return client.autonomyLevel === 2 && hasExplicitTerms
+    ? { action: 'AUTO_SEND', draftedMessage }
+    : { action: 'DRAFT_FOR_APPROVAL', draftedMessage };
+}
+
+function stripUndefined<T extends object>(obj: T): Partial<T> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
+
+/** Map a decision to the persisted message status. */
+export function decisionStatus(decision: Decision): 'auto_sent' | 'escalated' | 'drafted' {
+  return decision.action === 'AUTO_SEND' ? 'auto_sent' : decision.action === 'ESCALATE' ? 'escalated' : 'drafted';
 }

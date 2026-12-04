@@ -1,45 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { decideAction, classifySituation, SituationType } from '@/lib/agent';
+import { classifySituation, decideAction } from '@/lib/agent';
+import { decisionMessageFields, loadAgentTarget, readNegotiationTerms } from '@/lib/agentRequest';
+import { handleRouteError, LIMITS, optionalEnum, optionalString, readJsonBody, SITUATION_TYPES } from '@/lib/validate';
 
+// POST /api/agent/draft
+// body { clientId, invoiceId, situationType?, clientMessage?, requestedDiscountPct?, requestedDelayDays? }
 export async function POST(req: NextRequest) {
   try {
-    const { clientId, invoiceId, situationType } = await req.json();
+    const body = await readJsonBody(req);
+    const { client, invoice } = await loadAgentTarget(body);
+    const clientMessage = optionalString(body, 'clientMessage', { maxLength: LIMITS.MAX_MESSAGE_LENGTH });
+    const terms = readNegotiationTerms(body);
+    const situationType =
+      optionalEnum(body, 'situationType', SITUATION_TYPES) ?? classifySituation(clientMessage, client.freelancer);
 
-    const client = await prisma.client.findUnique({
-      where: { id: clientId },
-      include: { freelancer: true },
-    });
-    const invoice = await prisma.invoice.findUnique({ where: { id: invoiceId } });
-
-    if (!client || !invoice) {
-      return NextResponse.json({ error: 'Client or invoice not found' }, { status: 404 });
-    }
-
-    const decision = await decideAction(
-      client,
-      client.freelancer,
-      invoice,
-      situationType as SituationType
-    );
-
-    const status =
-      decision.action === 'AUTO_SEND' ? 'auto_sent' :
-      decision.action === 'ESCALATE' ? 'escalated' : 'drafted';
+    const decision = await decideAction(client, client.freelancer, invoice, situationType, clientMessage, terms);
 
     const message = await prisma.message.create({
       data: {
-        invoiceId,
-        clientId,
+        invoiceId: invoice.id,
+        clientId: client.id,
         sender: 'agent',
-        content: decision.action === 'ESCALATE' ? decision.reason : decision.draftedMessage,
-        status,
+        situationType,
+        ...decisionMessageFields(decision),
       },
     });
 
-    return NextResponse.json({ message, decision });
+    return NextResponse.json({ message, decision, situationType });
   } catch (err) {
-    console.error(err);
-    return NextResponse.json({ error: 'Failed to draft message' }, { status: 500 });
+    return handleRouteError(err, '[POST /api/agent/draft]', 'Failed to draft message');
   }
 }

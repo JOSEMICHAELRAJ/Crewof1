@@ -1,46 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { decideAction, classifySituation } from '@/lib/agent';
+import { classifySituation, decideAction } from '@/lib/agent';
+import { decisionMessageFields, loadAgentTarget, readNegotiationTerms } from '@/lib/agentRequest';
+import { handleRouteError, LIMITS, readJsonBody, requireString } from '@/lib/validate';
 
+// POST /api/simulate-reply
+// body { clientId, invoiceId, content, requestedDiscountPct?, requestedDelayDays? }
 export async function POST(req: NextRequest) {
   try {
-    const { clientId, invoiceId, content } = await req.json();
-
-    const client = await prisma.client.findUnique({
-      where: { id: clientId },
-      include: { freelancer: true },
-    });
-    const invoice = await prisma.invoice.findUnique({ where: { id: invoiceId } });
-
-    if (!client || !invoice) {
-      return NextResponse.json({ error: 'Client or invoice not found' }, { status: 404 });
-    }
-
-    // Save the simulated client message
-    const clientMessage = await prisma.message.create({
-      data: { invoiceId, clientId, sender: 'client', content, status: 'received' },
-    });
+    const body = await readJsonBody(req);
+    const content = requireString(body, 'content', { maxLength: LIMITS.MAX_MESSAGE_LENGTH });
+    const { client, invoice } = await loadAgentTarget(body);
+    const terms = readNegotiationTerms(body);
 
     const situationType = classifySituation(content, client.freelancer);
-    const decision = await decideAction(client, client.freelancer, invoice, situationType, content);
+    // Decide first: if the LLM call fails we don't leave an orphaned client message behind.
+    const decision = await decideAction(client, client.freelancer, invoice, situationType, content, terms);
 
-    const status =
-      decision.action === 'AUTO_SEND' ? 'auto_sent' :
-      decision.action === 'ESCALATE' ? 'escalated' : 'drafted';
-
-    const agentMessage = await prisma.message.create({
-      data: {
-        invoiceId,
-        clientId,
-        sender: 'agent',
-        content: decision.action === 'ESCALATE' ? decision.reason : decision.draftedMessage,
-        status,
-      },
-    });
+    // Explicit timestamps keep thread order stable (client message, then agent reply).
+    const receivedAt = new Date();
+    const repliedAt = new Date(receivedAt.getTime() + 1);
+    const [clientMessage, agentMessage] = await prisma.$transaction([
+      prisma.message.create({
+        data: { invoiceId: invoice.id, clientId: client.id, sender: 'client', content, status: 'received', situationType, createdAt: receivedAt },
+      }),
+      prisma.message.create({
+        data: {
+          invoiceId: invoice.id,
+          clientId: client.id,
+          sender: 'agent',
+          situationType,
+          createdAt: repliedAt,
+          ...decisionMessageFields(decision),
+        },
+      }),
+    ]);
 
     return NextResponse.json({ clientMessage, agentMessage, decision, situationType });
   } catch (err) {
-    console.error(err);
-    return NextResponse.json({ error: 'Failed to process reply' }, { status: 500 });
+    return handleRouteError(err, '[POST /api/simulate-reply]', 'Failed to process reply');
   }
 }

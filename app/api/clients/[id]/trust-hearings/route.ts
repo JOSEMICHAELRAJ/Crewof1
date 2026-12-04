@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { handleRouteError, notFound } from '@/lib/validate';
 
 // GET /api/clients/:id/trust-hearings — list hearings for a client, newest first
 export async function GET(
@@ -10,7 +11,7 @@ export async function GET(
     const { id } = await params;
 
     const client = await prisma.client.findUnique({ where: { id } });
-    if (!client) return NextResponse.json({ error: 'Client not found' }, { status: 404 });
+    if (!client) throw notFound('Client not found');
 
     const hearings = await prisma.trustHearing.findMany({
       where: { clientId: id },
@@ -19,7 +20,6 @@ export async function GET(
 
     return NextResponse.json(hearings);
   } catch (err) {
-    console.error('[GET /api/clients/:id/trust-hearings]', err);
-    return NextResponse.json({ error: 'Failed to fetch hearings' }, { status: 500 });
+    return handleRouteError(err, '[GET /api/clients/:id/trust-hearings]', 'Failed to fetch hearings');
   }
 }
